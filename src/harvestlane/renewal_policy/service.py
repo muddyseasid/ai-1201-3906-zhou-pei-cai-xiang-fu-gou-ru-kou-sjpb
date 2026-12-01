@@ -4,14 +4,15 @@ import json
 from pathlib import Path
 import sqlite3
 
-from ..model import Conflict, ContractError, Missing, encoded, fingerprint, identifier, integer, mapping, text
+from ..model import Conflict, ContractError, Missing, encoded, fingerprint, identifier, integer, mapping, sequence, text
 from .contracts import Snapshot, parse_changes
 
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS commit_log (
     generation INTEGER PRIMARY KEY, base INTEGER NOT NULL,
-    configuration TEXT NOT NULL, search TEXT NOT NULL, hash TEXT NOT NULL
+    configuration TEXT NOT NULL, search TEXT NOT NULL, hash TEXT NOT NULL,
+    effective_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS entries (
     link INTEGER NOT NULL, item TEXT NOT NULL, serial INTEGER NOT NULL, data TEXT,
@@ -34,6 +35,12 @@ class Database:
         with closing(sqlite3.connect(self.path)) as builder:
             builder.execute('PRAGMA journal_mode=WAL')
             builder.executescript(SCHEMA)
+            try:
+                builder.execute('ALTER TABLE commit_log ADD COLUMN effective_at INTEGER NOT NULL DEFAULT 0')
+                builder.commit()
+            except sqlite3.OperationalError:
+                # 列已存在（新库的 SCHEMA 已含该列，或迁移已执行）。
+                pass
 
     @contextmanager
     def enter(self, *, consolidate=False):
@@ -62,8 +69,8 @@ def shift(db, target, status, who):
 
 def meta(db, version):
     if not version:
-        return (0,'{}','{}','')
-    result = db.execute('SELECT base,configuration,search,hash FROM commit_log WHERE generation=?',(version,)).fetchone()
+        return (0,'{}','{}','',0)
+    result = db.execute('SELECT base,configuration,search,hash,effective_at FROM commit_log WHERE generation=?',(version,)).fetchone()
     if result is None:
         raise Missing('UNKNOWN_GENERATION')
     return result
@@ -107,32 +114,57 @@ class Catalog:
         self.database = Database(file)
         self.assemble = compiler
 
-    def read(self):
+    def read(self, at=None):
         with self.database.enter() as db:
-            epoch, version = head(db)
-            parent, options, index, digest = meta(db,version)
+            epoch, head_version = head(db)
+            version = head_version
+            parent, options, index, digest, effective_at = meta(db, version)
+            if at is not None:
+                # 按裁决时刻沿 base 链找首个已到生效刻的内容版本：
+                # 带未来 effective_at 的发版已登记进头部，但在生效刻之前
+                # 仍裁决上一激活版本；生效后才切换到新内容。
+                candidate = head_version
+                while candidate:
+                    candidate_parent, _cfg, _img, _seal, candidate_effective = meta(db, candidate)
+                    if candidate_effective <= at:
+                        version = candidate
+                        parent, options, index, digest, effective_at = meta(db, version)
+                        break
+                    candidate = candidate_parent
+                else:
+                    version = 0
+                    parent, options, index, digest, effective_at = meta(db, 0)
             entries,_ = reconstruct(db,version)
             freezes = {key:dict(revision=turn,blocked=bool(deny),reason=info)
                        for key,turn,deny,info in db.execute('SELECT * FROM restriction')}
-        return Snapshot(epoch,version,parent,digest,json.loads(index),json.loads(options),freezes,entries)
+        return Snapshot(epoch,version,parent,digest,json.loads(index),json.loads(options),freezes,entries,effective_at)
 
     def promote(self, record):
         commands = parse_changes(mapping(record,'change transaction'))
+        effective_at = integer(record.get('effective_at', 0), 'release effective_at', 0)
         with self.database.enter(consolidate=True) as db:
             epoch, parent = guard_sequence(db,record)
-            _, config, current_image, seal = meta(db,parent)
+            _, config, current_image, seal, _parent_effective = meta(db,parent)
             entries, certs = reconstruct(db,parent)
             mutations = apply(commands,entries,certs)
             policy = mapping(record.get('policy',json.loads(config)),'release options')
+            # 突发禁售召回也可以直接挂在发版事务上：归一化进 guard.recalls，
+            # 随版本一起编译、持久化并在裁决时按生效刻时间门控。
+            if record.get('recalls') is not None:
+                guard = policy.setdefault('guard', {})
+                merged = list(guard.get('recalls', []))
+                merged.extend(sequence(record['recalls'], 'recalls', 40))
+                guard['recalls'] = merged
             if len(entries)>3000:
                 raise ContractError('CATALOG_CAPACITY')
             compiled = self.assemble(entries,policy,json.loads(current_image),{key for key,_,_ in mutations})
             token = fingerprint({'entries':entries,'certificates':certs,'options':policy,'search':compiled})
-            stats = {'digest':token,'rejected':commands.rejected,'accepted':len(commands.records),'removed':len(commands.removed)}
+            stats = {'digest':token,'rejected':commands.rejected,'accepted':len(commands.records),'removed':len(commands.removed),
+                     'effective_at':effective_at}
             if token==seal:
                 return stats | dict(epoch=epoch,version=parent,unchanged=True)
-            generation = db.execute('INSERT INTO commit_log(base,configuration,search,hash) VALUES (?,?,?,?)',
-                                    (parent,encoded(policy),encoded(compiled),token)).lastrowid
+            generation = db.execute('INSERT INTO commit_log(base,configuration,search,hash,effective_at) VALUES (?,?,?,?,?)',
+                                    (parent,encoded(policy),encoded(compiled),token,effective_at)).lastrowid
             db.executemany('INSERT INTO entries VALUES (?,?,?,?)', ((generation,*row) for row in mutations))
             who = identifier(record.get('operator','desk'),'issuer')
             return stats | dict(epoch=shift(db,generation,'publish',who),version=generation)
@@ -171,7 +203,7 @@ class Catalog:
 
     def release_info(self, version):
         with self.database.enter() as db:
-            parent, _, _, digest = meta(db,version)
+            parent, _, _, digest, _effective = meta(db,version)
             records,revisions = reconstruct(db,version)
             return dict(parent=parent,version=version,digest=digest,records=len(records),
                         tombstones=len(revisions)-len(records))

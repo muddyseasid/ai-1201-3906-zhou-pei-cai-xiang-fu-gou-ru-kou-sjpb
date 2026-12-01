@@ -11,6 +11,7 @@ class DeliveryCalendar:
     closed: frozenset
     blocked_routes: frozenset
     count: int
+    clock_day_seconds: int = 86400
 
 
 def date_value(text):
@@ -27,7 +28,8 @@ def settings(info):
     return DeliveryCalendar(integer(info.get('max_wait',14),'maximum ship delay',1,45),
                             frozenset(date_value(day) for day in closures),
                             frozenset(strings(info.get('blocked_routes',[]),'blocked routes')),
-                            integer(info.get('deliveries',2),'delivery steps',1,8))
+                            integer(info.get('deliveries',2),'delivery steps',1,8),
+                            integer(info.get('clock_day_seconds',86400),'clock seconds per ship day',1,10**9))
 
 
 def restrictions(member, entry):

@@ -14,6 +14,7 @@
 | M5 checkout_lane | 按组权重使用最大余数法分配位置，可在类别稀缺时回收容量 | `POST /route-renewal` | `src/harvestlane/checkout_lane/contracts.py` `src/harvestlane/checkout_lane/quota.py` `src/harvestlane/checkout_lane/service.py` | `tests/test_checkout_lane.py` |
 | M6 exposure_journal | 记录决定与后续结果，按窗口查阅去重后的观测 | `GET /activity` | `src/harvestlane/exposure_journal/contracts.py`  `src/harvestlane/exposure_journal/service.py` | `tests/test_exposure_journal.py` |
 | M7 delivery_schedule | 按配送线路、下单日期和会员条件核算可送日期 | `POST /route-renewal` | `src/harvestlane/delivery_schedule/contracts.py` `src/harvestlane/delivery_schedule/delivery_schedule_rules.py` | `tests/test_delivery_schedule.py` |
+| M8 shipping_window | 组件保质期对照实际发货窗覆盖裁决，带起送日时按可发日顺延选槽，保留全量槽位痕迹 | `POST /route-renewal` | `src/harvestlane/shipping_window/contracts.py` `src/harvestlane/shipping_window/planner.py` | `tests/test_shipping_window_task.py` |
 
 ## 边界回归
 
@@ -27,5 +28,12 @@
 | TRAP-50 | 通道量纲变更不应改变融合排名 | `src/harvestlane/renewal_recall/service.py` | `tests/test_renewal_recall.py::TestRetrieval::test_fusion_scale_invariance` |
 | TRAP-53 | 加入其他候选不改变已存在候选的信号 | `src/harvestlane/cohort_routing/service.py` | `tests/test_cohort_routing.py::TestSignal::test_candidate_invariance_in_mixed_batch` |
 | TRAP-54 | 修改字典后下游不复用上一份索引 | `src/harvestlane/renewal_recall/service.py` | `tests/test_renewal_recall.py::TestRetrieval::test_upstream_dictionary_replacement` |
+| SHIP-1 | 截单时刻有效不等于发货窗内有效：组件撑不到窗末必须整箱排除 | `src/harvestlane/shipping_window/contracts.py` `src/harvestlane/box_composition/service.py` | `tests/test_shipping_window_task.py::TestShippingEligibility::test_shipping_window_beyond_component_end_excludes_boxes` |
+| SHIP-2 | 右端点相等按左闭右开仍有效，边界不得重复拦截 | `src/harvestlane/shipping_window/contracts.py` | `tests/test_shipping_window_task.py::TestShippingWindowPure::test_component_must_cover_entire_window` |
+| SHIP-3 | 首个可发日不可行时顺延到首个全覆盖的后一个可发日，并记录到货节奏变化 | `src/harvestlane/shipping_window/planner.py` `src/harvestlane/delivery_schedule/service.py` | `tests/test_shipping_window_task.py::TestShippingEligibility::test_delivery_from_drives_postponement_to_next_feasible_day` |
+| SHIP-4 | 所有可发日都盖不住时不得顺延硬出候选 | `src/harvestlane/shipping_window/contracts.py` | `tests/test_shipping_window_task.py::TestShippingWindowPure::test_expiry_cannot_be_rescued_by_later_slot` |
+| RECALL-1 | 召回未到生效刻不提前拦，生效刻（含）后立即按禁售失效 | `src/harvestlane/box_composition/kit.py` | `tests/test_shipping_window_task.py::TestRecallEffectiveTime::test_recall_is_enforced_at_and_after_effective_moment` |
+| RECALL-2 | 召回件不得从旧索引通道流出：先过滤后召回，重启后仍生效 | `src/harvestlane/flow.py` `src/harvestlane/box_composition/service.py` | `tests/test_shipping_window_task.py::TestRecallEffectiveTime::test_recall_release_is_immediate_and_never_flows_from_old_index` |
+| EFFECT-1 | 发版事务 `effective_at` 未到时仍裁决上一激活版本，生效后切换且可重启复现 | `src/harvestlane/renewal_policy/service.py` `src/harvestlane/flow.py` | `tests/test_shipping_window_task.py::TestReleaseEffectiveAt::test_future_effective_release_awaits_effective_moment` |
 
 发布安装同一个版本的索引、信号、限制与排序策略。服务以一次读取获得内容和实时限制，每张回执记录使用的版本与激活代际。

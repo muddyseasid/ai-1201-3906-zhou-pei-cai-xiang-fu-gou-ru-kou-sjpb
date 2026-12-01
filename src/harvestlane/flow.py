@@ -5,7 +5,7 @@ from .model import Candidate, Conflict, Missing, Request, identifier, integer, m
 from .renewal_policy.service import Catalog
 from .renewal_recall.service import compile_index, inspect_query
 from .cohort_routing.service import distribution, epoch_horizon, validate as check_signal
-from .box_composition.service import available, eligible_revision, validate as check_rules
+from .box_composition.service import available_with_shipping, eligible_revision, validate as check_rules
 from .checkout_lane.service import choose_with_metrics, validate as check_ranking
 from .exposure_journal.contracts import RunKey, rolling_funnel
 from .exposure_journal.service import Receipts
@@ -18,19 +18,42 @@ def prepare(records, options, before, changes):
     return compile_index(records,options,before,changes)
 
 
+def shipping_summary(plans):
+    choices = {}
+    checked = feasible = postponed = excluded = 0
+    reason_counts = {}
+    for key, plan in plans.items():
+        checked += 1
+        chosen = plan.get('slot')
+        if chosen is None:
+            excluded += 1
+            reason = plan.get('reason') or 'SHIP_WINDOW_UNAVAILABLE'
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            continue
+        feasible += 1
+        if plan.get('postponed'):
+            postponed += 1
+        choices[key] = {'chosen_day': plan.get('chosen_day'), 'slot': chosen,
+                        'postponed': bool(plan.get('postponed')), 'window': plan.get('window'),
+                        'chosen_offset_days': plan.get('chosen_offset_days', 0)}
+    return {'enabled': bool(plans), 'checked': checked, 'feasible': feasible,
+            'postponed': postponed, 'excluded': excluded, 'reasons': reason_counts, 'choices': choices}
+
+
 def evaluate(envelope, query, recorder):
-    admitted, restrictions = available(envelope,query)
+    admitted, restrictions, plans = available_with_shipping(envelope,query)
     visibility = replace(envelope,rows=admitted)
     matches, retrieval = inspect_query(visibility,query)
     window = epoch_horizon(envelope,query.at)
     telemetry = recorder.observations(envelope.epoch,window['first_observation'],window['before'])
     cohort, hits, bands = distribution(envelope,query,matches,telemetry)
-    candidates, warnings = assess(visibility,query,hits,cohort)
+    candidates, warnings = assess(visibility,query,hits,cohort,plans)
     combined = restrictions | {code:warnings[code]+restrictions.get(code,0) for code in warnings}
     response = choose_with_metrics(envelope,query,cohort,candidates)
     return response | {'filtered':combined,'signals':asdict(bands),'recalled':retrieval['methods'] and len(matches) or 0,
                        'observation_window':window,'search':retrieval,'route':cohort.lane,'experiment':cohort.experiment,'bucket':cohort.bucket,
-                       'digest':envelope.digest,'at':query.at,'route_reason':cohort.reason}
+                       'digest':envelope.digest,'at':query.at,'route_reason':cohort.reason,
+                       'shipping':shipping_summary(plans)}
 
 
 def health(snapshot):
@@ -55,7 +78,9 @@ class Desk:
     def find(self, incoming):
         lookup = Request.parse(incoming)
         for attempt in range(3):
-            loaded = self.catalog.read()
+            # 按裁决时刻解析激活内容：带未来生效刻的发版已登记但不提前生效，
+            # 早于生效刻的截单仍按上一激活代际裁决，生效后再用新状态。
+            loaded = self.catalog.read(at=lookup.at)
             nonce = RunKey.build(lookup,loaded)
             replay = self.receipts.replay(nonce)
             if replay is None:

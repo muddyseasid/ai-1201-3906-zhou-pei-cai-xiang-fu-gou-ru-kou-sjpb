@@ -111,16 +111,35 @@ class Request:
     limit: int = 5
     request_id: str = ''
     cursor: str = ''
+    # 实际发货窗，与 at 同一整数时钟，区间 [starts, ends) 左闭右开。
+    # 缺省时发货有效性回退到截单时刻 at 的点判语义。
+    starts: int | None = None
+    ends: int | None = None
 
     @classmethod
     def parse(cls, raw):
         body = Read(raw,'query payload')
         identity = body.restricted('request_id') if 'request_id' in body.document else ''
+        starts = None
+        ends = None
+        if 'starts' in body.document or 'ends' in body.document:
+            if 'starts' not in body.document or 'ends' not in body.document:
+                raise ContractError('starts','SHIPPING_WINDOW_PAIR_REQUIRED')
+            starts = integer(body.document['starts'], 'shipping window start')
+            ends = integer(body.document['ends'], 'shipping window end')
+        else:
+            # 兼容显式发货窗数组写法：shipping_window / ship_window: [start, end]。
+            alias_window = body.document.get('shipping_window', body.document.get('ship_window'))
+            if isinstance(alias_window, list) and len(alias_window) == 2:
+                starts = integer(alias_window[0], 'shipping window start')
+                ends = integer(alias_window[1], 'shipping window end')
+        if starts is not None and starts >= ends:
+            raise ContractError('ends','INVERTED_SHIPPING_WINDOW')
         return cls(query=body.field('query','',text,512,blank=True),at=body.field('at',None,integer),
                    region=body.restricted('region','central'),actor=body.restricted('actor','desk'),
                    roles=body.field('roles',[],strings,16),facets=body.facets(16), request_id=identity,
                    limit=body.field('limit',5,integer,1,30),follow_up=body.field('follow_up','',text,256,blank=True),
-                   cursor=body.field('cursor','',text,600,blank=True))
+                   cursor=body.field('cursor','',text,600,blank=True),starts=starts,ends=ends)
 
 
 @dataclass(frozen=True)

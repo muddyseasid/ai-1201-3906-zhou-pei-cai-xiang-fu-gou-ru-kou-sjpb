@@ -14,6 +14,7 @@ class Snapshot:
     policy: Mapping
     holds: Mapping
     rows: Mapping
+    effective_at: int = 0
 
 
 @dataclass(frozen=True)
